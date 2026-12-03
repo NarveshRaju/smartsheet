@@ -90,7 +90,7 @@ export default function NewConnectionModal({ isOpen, onClose, onCreated }: Props
           </button>
         </div>
 
-        <form onSubmit={handleSave}>
+        <form className="modal-form" onSubmit={handleSave}>
           <div className="modal-body">
             {error && <div className="alert alert-error">{error}</div>}
 

@@ -47,8 +47,7 @@ export default function CalendarSelector({ selectedCalendarId, onSelect, disable
     }
   };
 
-  const handleCreateCalendar = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCreateCalendar = async () => {
     if (!newCalendarName.trim()) {
       setCreateError('Please enter a calendar name');
       return;
@@ -119,9 +118,9 @@ export default function CalendarSelector({ selectedCalendarId, onSelect, disable
       {error && <div className="alert alert-error">{error}</div>}
       {successMsg && <div className="alert alert-success">{successMsg}</div>}
 
-      {/* Inline Create Calendar Panel */}
+      {/* Inline Create Calendar Panel (div avoids nested <form> inside NewConnectionModal) */}
       {showCreateModal && (
-        <form onSubmit={handleCreateCalendar} className="create-calendar-box">
+        <div className="create-calendar-box">
           <div className="create-calendar-header">
             <h4>✨ Create New Google Calendar</h4>
             <span className="create-calendar-hint">A new calendar will be added to your Google account</span>
@@ -138,6 +137,12 @@ export default function CalendarSelector({ selectedCalendarId, onSelect, disable
                 placeholder="e.g. Smartsheet Sync, Project Milestones"
                 value={newCalendarName}
                 onChange={(e) => setNewCalendarName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleCreateCalendar();
+                  }
+                }}
                 disabled={creating}
                 autoFocus
               />
@@ -150,6 +155,12 @@ export default function CalendarSelector({ selectedCalendarId, onSelect, disable
                 placeholder="e.g. Synced automatically from Smartsheet"
                 value={newCalendarDesc}
                 onChange={(e) => setNewCalendarDesc(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleCreateCalendar();
+                  }
+                }}
                 disabled={creating}
               />
             </div>
@@ -165,14 +176,15 @@ export default function CalendarSelector({ selectedCalendarId, onSelect, disable
               Cancel
             </button>
             <button
-              type="submit"
+              type="button"
               className="btn btn-accent btn-sm"
+              onClick={() => void handleCreateCalendar()}
               disabled={creating || !newCalendarName.trim()}
             >
               {creating ? 'Creating...' : '✓ Create & Select Calendar'}
             </button>
           </div>
-        </form>
+        </div>
       )}
 
       <div className="selector-search">

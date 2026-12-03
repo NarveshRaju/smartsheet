@@ -25,7 +25,7 @@ export default function SheetSelector({ selectedSheetId, onSelect, disabled }: P
     <div className="selector-card">
       <div className="selector-header">
         <h3>📋 Smartsheet Sheet</h3>
-        <button className="btn btn-ghost btn-sm" onClick={loadSheets} disabled={loading}>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={loadSheets} disabled={loading}>
           {loading ? '↻' : '↻ Refresh'}
         </button>
       </div>
@@ -40,10 +40,10 @@ export default function SheetSelector({ selectedSheetId, onSelect, disabled }: P
         ) : filtered.length === 0 ? (
           <div className="selector-empty">No sheets found</div>
         ) : filtered.map(sheet => (
-          <button key={sheet.id}
+          <button key={sheet.id} type="button"
             className={'selector-item ' + (selectedSheetId === sheet.id ? 'selected' : '')}
             onClick={() => onSelect(sheet)} disabled={disabled}>
-            <span className="selector-item-name">{sheet.name}</span>
+            <span className="selector-item-name"><span>{sheet.name}</span></span>
             <span className="selector-item-meta">{sheet.accessLevel}</span>
           </button>
         ))}
