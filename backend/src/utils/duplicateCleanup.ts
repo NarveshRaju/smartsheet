@@ -25,7 +25,7 @@ export function planDuplicateCleanup(
   }
   const result: DuplicateCandidate[] = [];
   for (const event of events) {
-    if (!event.id || event.status === 'cancelled' || event.recurrence || event.recurringEventId || protectedIds.has(event.id)) continue;
+    if (!event.id || event.status === 'cancelled' || event.recurringEventId || protectedIds.has(event.id)) continue;
     const tags = event.extendedProperties?.private;
     if (tags?.smartsheetSheetId === sheetId && tags.smartsheetRowId) {
       const rowId = tags.smartsheetRowId;
@@ -34,7 +34,7 @@ export function planDuplicateCleanup(
       } else if (reconciled.has(rowId) && reconciled.get(rowId)?.eventId !== event.id) {
         result.push({ event: event as Event & { id: string }, rowId, reason: 'same-source-row' });
       }
-    } else if (allowUnownedCleanup && !tags?.smartsheetRowId && !tags?.smartsheetSheetId) {
+    } else if (allowUnownedCleanup && !event.recurrence && !tags?.smartsheetRowId && !tags?.smartsheetSheetId) {
       // Legacy entries without metadata require a complete content match, never
       // merely the same name/day. Other sheets and recurring entries are excluded.
       try {

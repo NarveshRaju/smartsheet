@@ -43,6 +43,8 @@ export interface ColumnMapping {
   attendee?: string;
   status?: string;
   color?: string;
+  recurring?: string;
+  recurringOccurrence?: string;
 }
 
 export interface SyncStats {

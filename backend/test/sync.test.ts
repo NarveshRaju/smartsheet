@@ -44,10 +44,10 @@ test('AI validation rejects impossible dates, missing fields, reversed ranges an
   assert.equal(retryDelay('junk'),60000);
 });
 
-function setup(rows: any[], events: any[] = [], records: any[] = []) {
+function setup(rows: any[], events: any[] = [], records: any[] = [], customMapping: any = mapping) {
   const writes: any[] = []; const creates: any[] = []; const deletes: string[] = [];
   let parses = 0;
-  const config = { id: 'config', userId: 'user', googleCalendarId: 'calendar', smartsheetSheetId: 'sheet', columnMapping: mapping, isEnabled:true };
+  const config = { id: 'config', userId: 'user', googleCalendarId: 'calendar', smartsheetSheetId: 'sheet', columnMapping: customMapping, isEnabled:true };
   syncDependencies.db = {
     syncConfiguration: { updateMany: async () => ({count:1}), findUniqueOrThrow: async () => config, update: async () => config },
     syncRecord: {
@@ -268,4 +268,78 @@ test('all-day to timed and back updates the same event and removes obsolete Goog
 test('calendar patch rejects mixed all-day and timed boundaries before sending', async () => {
   const {buildCalendarPatch}=await import('../src/utils/calendarPatch.js');
   assert.throws(()=>buildCalendarPatch({...event(),end:{date:'2026-09-19',timeZone:zone}}),/same date type/);
+});
+
+test('integration: recurring row creates series, adopts owned series idempotently, updates, clears, and deletes', async () => {
+  const { buildCalendarPatch } = await import('../src/utils/calendarPatch.js');
+  const recMapping = {
+    title: 'title',
+    startDate: 'date',
+    endDate: 'endDate',
+    recurring: 'rec',
+    recurringOccurrence: 'occ',
+  };
+  const recRow: any = {
+    id: '10',
+    cells: {
+      title: { value: 'Midweek Prayer' },
+      date: { value: '2026-12-01' },
+      endDate: { value: '2026-12-31' },
+      rec: { value: true },
+      occ: { value: 'Wednesday' },
+    },
+  };
+  const rows = [recRow];
+  const events: any[] = [];
+  const state = setup(rows, events, [], recMapping);
+  const merge = (target: any, patch: any) => {
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === null) delete target[key];
+      else if (typeof value === 'object' && !Array.isArray(value)) { target[key] ||= {}; merge(target[key], value); }
+      else target[key] = value;
+    }
+  };
+  syncDependencies.google.updateEvent = async (_u, _c, id, data) => {
+    merge(events.find(e => e.id === id), JSON.parse(JSON.stringify(buildCalendarPatch(data))));
+  };
+
+  // 1. Initial sync creates 1 recurring event
+  const r1 = await fullSync('config');
+  assert.equal(r1.created, 1);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].start.date, '2026-12-02');
+  assert.equal(events[0].end.date, '2026-12-03');
+  assert.deepEqual(events[0].recurrence, ['RRULE:FREQ=WEEKLY;BYDAY=WE;UNTIL=20261231']);
+
+  // 2. Simulate Google returning reordered RRULE with WKST=SU -> 0 writes on second sync
+  events[0].recurrence = ['RRULE:FREQ=WEEKLY;WKST=SU;UNTIL=20261231;BYDAY=WE'];
+  const r2 = await fullSync('config');
+  assert.equal(r2.created, 0);
+  assert.equal(r2.updated, 0);
+  assert.equal(r2.deleted, 0);
+  assert.equal(state.creates.length, 1);
+
+  // 3. Change recurring day to Friday -> updates the same event
+  recRow.cells.occ.value = 'Friday';
+  const r3 = await fullSync('config');
+  assert.equal(r3.updated, 1);
+  assert.equal(events[0].start.date, '2026-12-04');
+  assert.deepEqual(events[0].recurrence, ['RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20261231']);
+
+  // 4. Clear endDate -> recurring deactivates and clears RRULE on existing event
+  recRow.cells.endDate.value = '';
+  const r4 = await fullSync('config');
+  assert.equal(r4.updated, 1);
+  assert.equal(events[0].start.date, '2026-12-01');
+  assert.equal(events[0].recurrence, undefined);
+
+  // 5. Re-enable recurring then delete row -> recurring event is deleted cleanly
+  recRow.cells.endDate.value = '2026-12-31';
+  await fullSync('config');
+  assert.deepEqual(events[0].recurrence, ['RRULE:FREQ=WEEKLY;BYDAY=FR;UNTIL=20261231']);
+  rows.length = 0;
+  const r6 = await fullSync('config');
+  assert.equal(r6.deleted, 1);
+  assert.equal(events[0].status, 'cancelled');
+  assert.equal(state.deletes.length, 1);
 });

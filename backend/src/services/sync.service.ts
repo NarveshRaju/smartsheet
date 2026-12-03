@@ -93,7 +93,7 @@ async function executeFullSync(configId: string): Promise<SyncResult> {
     const byContent = new Map<string, (typeof events)>();
     for (const event of byId.values()) {
       const tags = event.extendedProperties?.private;
-      if (tags?.smartsheetSheetId === sheetId && tags.smartsheetRowId && !event.recurrence && !event.recurringEventId) {
+      if (tags?.smartsheetSheetId === sheetId && tags.smartsheetRowId && !event.recurringEventId) {
         bySource.set(tags.smartsheetRowId, [...(bySource.get(tags.smartsheetRowId) || []), event]);
       }
       // Only unowned events can be adopted by content. Never steal another row's event.
@@ -131,8 +131,8 @@ async function executeFullSync(configId: string): Promise<SyncResult> {
         await renew();
         const linked = record?.googleEventId ? byId.get(record.googleEventId) : undefined;
         const linkedTags = linked?.extendedProperties?.private;
-        let target = linked && !linked.recurrence && !linked.recurringEventId && !claimed.has(linked.id!) &&
-          ((!linkedTags?.smartsheetRowId && !linkedTags?.smartsheetSheetId) || (linkedTags?.smartsheetRowId === rowId && linkedTags.smartsheetSheetId === sheetId))
+        let target = linked && !linked.recurringEventId && !claimed.has(linked.id!) &&
+          ((!linkedTags?.smartsheetRowId && !linkedTags?.smartsheetSheetId && !linked.recurrence) || (linkedTags?.smartsheetRowId === rowId && linkedTags.smartsheetSheetId === sheetId))
           ? linked : bySource.get(rowId)?.find(e => !claimed.has(e.id!));
         if (!eventData || eventData.status === 'cancelled') {
           // Only explicit missing required fields produce null. Parse/AI failures throw and preserve events.
@@ -215,7 +215,7 @@ async function executeFullSync(configId: string): Promise<SyncResult> {
       try {
         const event = record.googleEventId ? byId.get(record.googleEventId) : undefined;
         const tags = event?.extendedProperties?.private;
-        if (event?.id && !event.recurrence && !event.recurringEventId && !claimed.has(event.id) && tags?.smartsheetSheetId === sheetId && tags.smartsheetRowId === record.smartsheetRowId) {
+        if (event?.id && !event.recurringEventId && !claimed.has(event.id) && tags?.smartsheetSheetId === sheetId && tags.smartsheetRowId === record.smartsheetRowId) {
           await syncDependencies.google.deleteEvent(userId, calendarId, event.id, event.etag || undefined);
           removedIds.add(event.id);
         }

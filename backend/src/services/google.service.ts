@@ -190,6 +190,9 @@ export async function createEvent(userId: string, calendarId: string, eventData:
   if (!insertBody.colorId) {
     delete insertBody.colorId;
   }
+  if (!insertBody.recurrence || insertBody.recurrence.length === 0) {
+    delete insertBody.recurrence;
+  }
   // A deleted deterministic ID is a tombstone. Its ETag gives a stable next generation,
   // including when an insert succeeded but its response or database write was lost.
   for (let generation = 0; generation < 10; generation++) {

@@ -15,6 +15,7 @@ export function buildCalendarPatch(event: CalendarEventData): calendar_v3.Schema
     start: boundary(event.start), end: boundary(event.end),
     description: event.description || '', location: event.location || '',
     attendees: event.attendees || [], status: event.status || 'confirmed',
+    recurrence: event.recurrence && event.recurrence.length > 0 ? event.recurrence : null,
   };
   if (event.colorId !== undefined) {
     patch.colorId = event.colorId || null;

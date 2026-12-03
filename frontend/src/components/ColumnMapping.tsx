@@ -15,6 +15,8 @@ const FIELDS = [
   { key: 'attendee', label: 'Attendees (Emails)', icon: '👥', required: false, desc: 'Comma-separated guest emails' },
   { key: 'status', label: 'Status', icon: '🔖', required: false, desc: 'Status (Confirmed / Tentative / Cancelled)' },
   { key: 'color', label: 'Event Color / Sub-Category', icon: '🎨', required: false, desc: 'Optional: assigns Google Calendar event color from cell color, code, or subcategory' },
+  { key: 'recurring', label: 'Recurring (Tick / Checkbox)', icon: '🔁', required: false, desc: 'Optional: tick/checkbox column enabling weekly recurrence (only active when End Date is specified)' },
+  { key: 'recurringOccurrence', label: 'Recurring Occurrence (Day of Week)', icon: '📆', required: false, desc: 'Optional: day(s) of the week to repeat on until End Date (e.g. Monday, Wed, Fri)' },
 ] as const;
 
 export default function ColumnMapping({ sheetId, mapping, onChange, disabled }: Props) {
@@ -42,6 +44,10 @@ export default function ColumnMapping({ sheetId, mapping, onChange, disabled }: 
             auto.endDate = col.id;
           } else if (!auto.startTime && lower.includes('start time')) {
             auto.startTime = col.id;
+          } else if (!auto.recurring && lower === 'recurring') {
+            auto.recurring = col.id;
+          } else if (!auto.recurringOccurrence && (lower.includes('recurring occur') || lower.includes('recurrence day'))) {
+            auto.recurringOccurrence = col.id;
           }
         }
         if (Object.keys(auto).length > 0) {
@@ -65,6 +71,11 @@ export default function ColumnMapping({ sheetId, mapping, onChange, disabled }: 
         {loading && <div className="spinner spinner-sm" />}
       </div>
       {error && <div className="alert alert-error">{error}</div>}
+      {(mapping.recurring || mapping.recurringOccurrence) && !mapping.endDate && (
+        <div className="alert alert-warning" style={{ marginBottom: '1rem' }}>
+          ⚠️ <strong>End Date Required for Recurring Events:</strong> Map an <strong>End Date</strong> column and fill in an End Date on recurring rows. Rows without an End Date will not repeat.
+        </div>
+      )}
       <div className="mapping-grid">
         {FIELDS.map(field => (
           <div key={field.key} className="mapping-field">

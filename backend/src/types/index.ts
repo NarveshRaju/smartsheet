@@ -11,6 +11,8 @@ export interface ColumnMapping {
   attendee?: string;
   status?: string;
   color?: string;
+  recurring?: string;
+  recurringOccurrence?: string;
 }
 
 export interface SyncConfigInput {
@@ -29,6 +31,7 @@ export interface CalendarEventData {
   colorId?: string | null;
   start: { dateTime?: string; date?: string; timeZone: string };
   end: { dateTime?: string; date?: string; timeZone: string };
+  recurrence?: string[] | null;
   attendees?: Array<{ email: string }>;
   status?: string;
   extendedProperties?: {

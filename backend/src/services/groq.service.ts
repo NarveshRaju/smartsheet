@@ -17,6 +17,7 @@ const eventSchema = z.object({
   summary: z.string().min(1), start: boundary, end: boundary,
   description: z.string().optional(), location: z.string().optional(),
   colorId: z.string().nullable().optional(),
+  recurrence: z.array(z.string()).nullable().optional(),
   attendees: z.array(z.object({ email: z.string().email() })).optional(),
   status: z.enum(['confirmed','tentative','cancelled']).optional(),
 }).refine(e => Boolean(e.start.date) === Boolean(e.end.date))

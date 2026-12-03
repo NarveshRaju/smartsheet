@@ -54,6 +54,8 @@ const syncConfigSchema = z.object({
     attendee: z.string().optional(),
     status: z.string().optional(),
     color: z.string().optional(),
+    recurring: z.string().optional(),
+    recurringOccurrence: z.string().optional(),
   }),
   isEnabled: z.boolean().optional(),
 });

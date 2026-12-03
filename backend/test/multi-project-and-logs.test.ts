@@ -97,7 +97,7 @@ test('getAllConfigsWithStats aggregates stats across multiple configurations', a
 
 
 import { parseColorToGoogleColorId, matchHexToGoogleColor, mapSmartsheetFormatToColor } from '../src/utils/colorMapper.js';
-import { mapRowToEvent, resolveRowColorId } from '../src/services/eventParser.js';
+import { mapRowToEvent, resolveRowColorId, isRecurringChecked, parseRecurringDays, resolveRecurrenceSpec } from '../src/services/eventParser.js';
 import { sameEvent, inputHash } from '../src/utils/eventIdentity.js';
 import { buildCalendarPatch } from '../src/utils/calendarPatch.js';
 
@@ -359,7 +359,7 @@ test('syncTargetRows performs fast targeted update on changed row with new color
       updatedEventPayload = desired;
     },
     createEvent: async () => 'new-gcal-id',
-    deleteEvent: async () => {},
+    deleteEvent: async () => { },
   };
 
   // Row has cell with color format 27 (Tomato / Red)
@@ -386,4 +386,162 @@ test('syncTargetRows performs fast targeted update on changed row with new color
     (syncDependencies as any).google = originalGoogle;
     (syncDependencies as any).smartsheet = originalSmartsheet;
   }
+});
+
+test('recurring feature: parses tick marks, weekdays, enforces endDate, and creates/clears weekly RRULE', async () => {
+  // 1. Tick mark parsing
+  assert.equal(isRecurringChecked({ value: true }), true);
+  assert.equal(isRecurringChecked({ value: false }), false);
+  assert.equal(isRecurringChecked({ value: 'true' }), true);
+  assert.equal(isRecurringChecked({ value: '✓' }), true);
+  assert.equal(isRecurringChecked({ value: '' }), false);
+  assert.equal(isRecurringChecked(undefined), false);
+
+  // 2. Weekday parsing
+  assert.deepEqual(parseRecurringDays('Wednesday'), ['WE']);
+  assert.deepEqual(parseRecurringDays('Mon, Wed, Fri'), ['MO', 'WE', 'FR']);
+  assert.deepEqual(parseRecurringDays('Tuesday & Thursday'), ['TU', 'TH']);
+  assert.deepEqual(parseRecurringDays('Weekdays'), ['MO', 'TU', 'WE', 'TH', 'FR']);
+  assert.deepEqual(parseRecurringDays('Sundays'), ['SU']);
+  assert.deepEqual(parseRecurringDays(''), []);
+
+  const mapping = {
+    title: 'title',
+    startDate: 'startDate',
+    startTime: 'startTime',
+    endDate: 'endDate',
+    endTime: 'endTime',
+    recurring: 'rec',
+    recurringOccurrence: 'occ',
+  };
+
+  // 3. Timed recurring event: Dec 1 (Tue) to Dec 31 (Thu) on Wednesdays 10:00 AM - 11:30 AM (America/Chicago)
+  const timedRow = {
+    id: 'r-rec-1',
+    cells: {
+      title: { value: 'Weekly Sync' },
+      startDate: { value: '2026-12-01' }, // Tuesday
+      startTime: { value: '10:00 AM' },
+      endDate: { value: '2026-12-31' }, // Thursday
+      endTime: { value: '11:30 AM' },
+      rec: { value: true },
+      occ: { value: 'Wednesday' },
+    },
+  };
+  const timedEvent = await mapRowToEvent(timedRow, mapping, 'America/Chicago');
+  assert.ok(timedEvent);
+  // First Wednesday on/after Dec 1 is Dec 2
+  assert.equal(timedEvent.start.dateTime, '2026-12-02T10:00:00');
+  assert.equal(timedEvent.end.dateTime, '2026-12-02T11:30:00');
+  // 2026-12-31 23:59:59 CST (UTC-6) = 2027-01-01 05:59:59Z
+  assert.deepEqual(timedEvent.recurrence, ['RRULE:FREQ=WEEKLY;BYDAY=WE;UNTIL=20270101T055959Z']);
+
+  // 4. All-day recurring event (startTime/endTime unmapped): Mon & Wed from Dec 1 to Dec 31
+  const allDayMapping = {
+    title: 'title',
+    startDate: 'startDate',
+    endDate: 'endDate',
+    recurring: 'rec',
+    recurringOccurrence: 'occ',
+  };
+  const allDayRow = {
+    id: 'r-rec-2',
+    cells: {
+      title: { value: 'Promo Days' },
+      startDate: { value: '2026-12-01' }, // Tuesday
+      endDate: { value: '2026-12-31' },
+      rec: { value: true },
+      occ: { displayValue: 'Monday, Wednesday' },
+    },
+  };
+  const allDayEvent = await mapRowToEvent(allDayRow, allDayMapping, 'America/Chicago');
+  assert.ok(allDayEvent);
+  assert.equal(allDayEvent.start.date, '2026-12-02'); // First matching day (Wed)
+  assert.equal(allDayEvent.end.date, '2026-12-03');   // Single-day occurrence (exclusive)
+  assert.deepEqual(allDayEvent.recurrence, ['RRULE:FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20261231']);
+
+  // 5. Missing End Date MUST disable recurring feature completely
+  const noEndDateRow = {
+    id: 'r-rec-no-end',
+    cells: {
+      title: { value: 'Missing End Date' },
+      startDate: { value: '2026-12-01' },
+      endDate: { value: '' },
+      rec: { value: true },
+      occ: { value: 'Wednesday' },
+    },
+  };
+  const noEndDateEvent = await mapRowToEvent(noEndDateRow, allDayMapping, 'UTC');
+  assert.ok(noEndDateEvent);
+  assert.equal(noEndDateEvent.start.date, '2026-12-01');
+  assert.equal(noEndDateEvent.end.date, '2026-12-02');
+  assert.equal(noEndDateEvent.recurrence, undefined, 'Recurring MUST NOT activate without an end date');
+
+  // 6. Unmapped End Date column MUST disable recurring feature
+  const noEndDateColMapping = {
+    title: 'title',
+    startDate: 'startDate',
+    recurring: 'rec',
+    recurringOccurrence: 'occ',
+  };
+  const noEndColEvent = await mapRowToEvent(allDayRow, noEndDateColMapping, 'UTC');
+  assert.ok(noEndColEvent);
+  assert.equal(noEndColEvent.recurrence, undefined);
+
+  // 7. Unticked Recurring checkbox leaves normal multi-day behavior intact
+  const untickedRow = {
+    id: 'r-rec-unticked',
+    cells: {
+      title: { value: 'Normal Span' },
+      startDate: { value: '2026-12-01' },
+      endDate: { value: '2026-12-05' },
+      rec: { value: false },
+      occ: { value: 'Wednesday' },
+    },
+  };
+  const untickedEvent = await mapRowToEvent(untickedRow, allDayMapping, 'UTC');
+  assert.ok(untickedEvent);
+  assert.equal(untickedEvent.start.date, '2026-12-01');
+  assert.equal(untickedEvent.end.date, '2026-12-06');
+  assert.equal(untickedEvent.recurrence, undefined);
+
+  // 8. Range contains zero occurrences of requested weekday -> returns null
+  const noMatchRangeRow = {
+    id: 'r-rec-nomatch',
+    cells: {
+      title: { value: 'No Friday Here' },
+      startDate: { value: '2026-12-01' }, // Tue
+      endDate: { value: '2026-12-02' },   // Wed
+      rec: { value: true },
+      occ: { value: 'Friday' },
+    },
+  };
+  const noMatchEvent = await mapRowToEvent(noMatchRangeRow, allDayMapping, 'UTC');
+  assert.equal(noMatchEvent, null);
+
+  // 9. sameEvent normalizes reordered RRULE from Google Calendar and detects clearing
+  const gcalReordered = {
+    summary: 'Promo Days',
+    start: { date: '2026-12-02' },
+    end: { date: '2026-12-03' },
+    recurrence: ['RRULE:FREQ=WEEKLY;WKST=SU;UNTIL=20261231;BYDAY=WE,MO'],
+  };
+  assert.equal(sameEvent(gcalReordered, allDayEvent, 'UTC'), true);
+  assert.equal(sameEvent(gcalReordered, { ...allDayEvent, recurrence: undefined }, 'UTC'), false);
+  assert.equal(buildCalendarPatch({ ...allDayEvent, recurrence: undefined }).recurrence, null);
+
+  // 10. resolveRecurrenceSpec validates endDate before startDate
+  const reversedSpec = resolveRecurrenceSpec(
+    {
+      id: 'r-rev',
+      cells: {
+        endDate: { value: '2026-11-30' },
+        rec: { value: true },
+        occ: { value: 'Wednesday' },
+      },
+    },
+    allDayMapping,
+    '2026-12-01'
+  );
+  assert.equal(reversedSpec.active, false);
 });

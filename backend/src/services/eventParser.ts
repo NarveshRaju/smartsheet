@@ -168,6 +168,171 @@ function parseSmartsheetDateTime(
   };
 }
 
+export type WeekdayCode = 'SU' | 'MO' | 'TU' | 'WE' | 'TH' | 'FR' | 'SA';
+const WEEKDAY_CODES: WeekdayCode[] = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+
+const TRUTHY_TICK_VALUES = new Set(['true', 'yes', 'y', '1', '✓', '✔', '☑', 'checked', 'x']);
+
+export function isRecurringChecked(cell: any): boolean {
+  if (!cell) return false;
+  if (typeof cell.value === 'boolean') return cell.value;
+  const raw = String(cell.value ?? cell.displayValue ?? '').trim().toLowerCase();
+  return TRUTHY_TICK_VALUES.has(raw);
+}
+
+export function parseRecurringDays(raw?: unknown): WeekdayCode[] {
+  if (raw === undefined || raw === null) return [];
+  const text = (Array.isArray(raw) ? raw.join(', ') : String(raw)).trim().toLowerCase();
+  if (!text) return [];
+
+  const matched = new Set<WeekdayCode>();
+  if (/\bweekdays\b/.test(text)) {
+    matched.add('MO');
+    matched.add('TU');
+    matched.add('WE');
+    matched.add('TH');
+    matched.add('FR');
+  }
+  if (/\bweekends\b/.test(text)) {
+    matched.add('SA');
+    matched.add('SU');
+  }
+  if (/\b(daily|everyday|every\s+day)\b/.test(text)) {
+    for (const code of WEEKDAY_CODES) matched.add(code);
+  }
+
+  const patterns: Array<[WeekdayCode, RegExp]> = [
+    ['SU', /\b(sundays?|sun|su)\b/],
+    ['MO', /\b(mondays?|mon|mo)\b/],
+    ['TU', /\b(tuesdays?|tues|tue|tu)\b/],
+    ['WE', /\b(wednesdays?|weds|wed|we)\b/],
+    ['TH', /\b(thursdays?|thurs|thur|thu|th)\b/],
+    ['FR', /\b(fridays?|fri|fr)\b/],
+    ['SA', /\b(saturdays?|sat|sa)\b/],
+  ];
+
+  for (const [code, regex] of patterns) {
+    if (regex.test(text)) {
+      matched.add(code);
+    }
+  }
+
+  return WEEKDAY_CODES.filter((code) => matched.has(code));
+}
+
+function formatWallClock(timestamp: number, timezone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date(timestamp));
+  const p = (type: string) => parts.find((x) => x.type === type)!.value;
+  return `${p('year')}-${p('month')}-${p('day')}T${p('hour')}:${p('minute')}:${p('second')}`;
+}
+
+function endOfDayUntilUtc(endDateOnly: string, timezone: string): string {
+  const compactFallback = `${endDateOnly.replace(/-/g, '')}T235959Z`;
+  try {
+    const local = `${endDateOnly}T23:59:59`;
+    const nominal = Date.parse(`${local}Z`);
+    if (isNaN(nominal)) return compactFallback;
+    const candidates: number[] = [];
+    for (const hours of [-36, 0, 36]) {
+      const sample = nominal + hours * 3_600_000;
+      const offset = Date.parse(`${formatWallClock(sample, timezone)}Z`) - sample;
+      const instant = nominal - offset;
+      if (formatWallClock(instant, timezone) === local) {
+        candidates.push(instant);
+      }
+    }
+    const resolved = candidates.length > 0
+      ? Math.max(...candidates)
+      : nominal - (Date.parse(`${formatWallClock(nominal, timezone)}Z`) - nominal);
+    return new Date(resolved).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+  } catch {
+    return compactFallback;
+  }
+}
+
+function buildWeeklyRRule(
+  byDays: WeekdayCode[],
+  endDateOnly: string,
+  isAllDay: boolean,
+  timezone: string
+): string {
+  const until = isAllDay
+    ? endDateOnly.replace(/-/g, '')
+    : endOfDayUntilUtc(endDateOnly, timezone);
+  return `RRULE:FREQ=WEEKLY;BYDAY=${byDays.join(',')};UNTIL=${until}`;
+}
+
+export interface RecurrenceSpec {
+  active: boolean;
+  hasOccurrence: boolean;
+  firstOccurrenceDate?: string;
+  endDateOnly?: string;
+  byDays?: WeekdayCode[];
+}
+
+export function resolveRecurrenceSpec(
+  row: any,
+  columnMapping: ColumnMapping,
+  startDateOnly: string
+): RecurrenceSpec {
+  // Feature requires: recurring tick column, recurring occurrence day column, AND endDate column
+  if (
+    !columnMapping.recurring?.trim() ||
+    !columnMapping.recurringOccurrence?.trim() ||
+    !columnMapping.endDate?.trim()
+  ) {
+    return { active: false, hasOccurrence: false };
+  }
+
+  if (!isRecurringChecked(row.cells?.[columnMapping.recurring])) {
+    return { active: false, hasOccurrence: false };
+  }
+
+  // Strictly only valid if end date is specified on this row
+  const endCell = row.cells?.[columnMapping.endDate];
+  const endDateStr = String(endCell?.value ?? endCell?.displayValue ?? '').trim();
+  if (!endDateStr) {
+    return { active: false, hasOccurrence: false };
+  }
+
+  const endComponents = parseDateComponents(endDateStr);
+  if (!endComponents) {
+    return { active: false, hasOccurrence: false };
+  }
+
+  const endDateOnly = `${String(endComponents.year).padStart(4, '0')}-${String(endComponents.month).padStart(2, '0')}-${String(endComponents.day).padStart(2, '0')}`;
+  if (endDateOnly < startDateOnly) {
+    return { active: false, hasOccurrence: false };
+  }
+
+  const occCell = row.cells?.[columnMapping.recurringOccurrence];
+  const occRaw = occCell?.displayValue ?? occCell?.value;
+  const byDays = parseRecurringDays(occRaw);
+  if (byDays.length === 0) {
+    return { active: false, hasOccurrence: false };
+  }
+
+  let firstOccurrenceDate: string | undefined;
+  for (let i = 0; i < 7; i++) {
+    const candidate = addDaysToDateString(startDateOnly, i);
+    if (candidate > endDateOnly) break;
+    const dow = new Date(`${candidate}T00:00:00Z`).getUTCDay();
+    if (byDays.includes(WEEKDAY_CODES[dow])) {
+      firstOccurrenceDate = candidate;
+      break;
+    }
+  }
+
+  if (!firstOccurrenceDate) {
+    return { active: true, hasOccurrence: false };
+  }
+
+  return { active: true, hasOccurrence: true, firstOccurrenceDate, endDateOnly, byDays };
+}
+
 function addDaysToDateString(dateStr: string, days: number): string {
   const [y, m, d] = dateStr.split('-').map(Number);
   const date = new Date(Date.UTC(y, m - 1, d));
@@ -234,11 +399,11 @@ function sanitizeCalendarEventRange(event: CalendarEventData, timezone: string):
 /**
  * Standard algorithmic row mapper.
  */
-function mapRowToEventStandard(
+function mapRowToEventStandardInternal(
   row: any,
   columnMapping: ColumnMapping,
   timezone: string
-): CalendarEventData | null {
+): { event: CalendarEventData | null; skipAi?: boolean } {
   const getCellValue = (columnId: string | undefined): string | undefined => {
     if (!columnId || !row.cells[columnId]) return undefined;
     return row.cells[columnId].value?.toString() || row.cells[columnId].displayValue;
@@ -247,7 +412,7 @@ function mapRowToEventStandard(
   const title = getCellValue(columnMapping.title);
   if (!title) {
     logger.debug(`Row ${row.id}: No title found, skipping`);
-    return null;
+    return { event: null, skipAi: true };
   }
 
   const startDateStr = getCellValue(columnMapping.startDate);
@@ -258,7 +423,7 @@ function mapRowToEventStandard(
   // 1. Start Date is strictly mandatory
   if (!startDateStr || !startDateStr.trim()) {
     logger.debug(`Row ${row.id}: Start date is blank, skipping calendar sync`);
-    return null;
+    return { event: null, skipAi: true };
   }
 
   // 2. Start Time check:
@@ -271,67 +436,121 @@ function mapRowToEventStandard(
 
   if (hasConfiguredStartTime && !hasExplicitStartTime && !dateHasEmbeddedTime && !isExplicitAllDay) {
     logger.debug(`Row ${row.id}: Start time is blank (configured start time column is empty), skipping calendar sync`);
-    return null;
+    return { event: null, skipAi: true };
   }
 
   const fallbackToAllDay = !hasConfiguredStartTime;
   const startParsed = parseSmartsheetDateTime(startDateStr, startTimeStr, 9, 0, fallbackToAllDay);
   if (!startParsed) {
     logger.debug(`Row ${row.id}: Invalid start date "${startDateStr}", skipping`);
-    return null;
+    return { event: null };
   }
 
   // If start time is neither a specific time nor an all-day event, skip calendar sync
   if (!startParsed.hasTime && !startParsed.isAllDay) {
     logger.debug(`Row ${row.id}: Start time is blank or invalid, skipping calendar sync`);
-    return null;
+    return { event: null, skipAi: true };
   }
 
-  let endParsed = parseSmartsheetDateTime(endDateStr || startDateStr, endTimeStr, 10, 0, fallbackToAllDay);
+  const recurrenceSpec = resolveRecurrenceSpec(row, columnMapping, startParsed.dateOnly);
+  if (recurrenceSpec.active && !recurrenceSpec.hasOccurrence) {
+    logger.debug(`Row ${row.id}: No matching recurring weekday between ${startParsed.dateOnly} and endDate, skipping`);
+    return { event: null, skipAi: true };
+  }
 
   let event: CalendarEventData;
 
-  if (startParsed.isAllDay) {
-    // All-day event: end.date is exclusive in Google Calendar API
-    let endDateOnly = endParsed?.dateOnly || startParsed.dateOnly;
-    if (endDateOnly <= startParsed.dateOnly) {
-      endDateOnly = addDaysToDateString(startParsed.dateOnly, 1);
+  if (recurrenceSpec.active && recurrenceSpec.hasOccurrence && recurrenceSpec.firstOccurrenceDate && recurrenceSpec.endDateOnly && recurrenceSpec.byDays) {
+    const occDate = recurrenceSpec.firstOccurrenceDate;
+    const rrule = buildWeeklyRRule(recurrenceSpec.byDays, recurrenceSpec.endDateOnly, startParsed.isAllDay, timezone);
+
+    if (startParsed.isAllDay) {
+      event = {
+        summary: title,
+        start: { date: occDate, timeZone: timezone },
+        end: { date: addDaysToDateString(occDate, 1), timeZone: timezone },
+        recurrence: [rrule],
+      };
     } else {
-      // In Smartsheet, a date range like 01/05/27 to 01/07/27 is inclusive.
-      // In Google Calendar API, end.date is exclusive. So add 1 day to make it cover through the end date.
-      endDateOnly = addDaysToDateString(endDateOnly, 1);
-    }
-    event = {
-      summary: title,
-      start: { date: startParsed.dateOnly, timeZone: timezone },
-      end: { date: endDateOnly, timeZone: timezone },
-    };
-  } else {
-    // Timed event: both start and end MUST be dateTime for Google Calendar
-    let endDateTime = endParsed?.hasTime && endParsed?.dateTime ? endParsed.dateTime : undefined;
-    const startTimeMs = new Date(startParsed.dateTime!).getTime();
-    if (!endDateTime || new Date(endDateTime).getTime() <= startTimeMs) {
-      // Default to 1 hour after start if no valid end time is specified
-      const [datePart, timePart] = startParsed.dateTime!.split('T');
-      if (timePart) {
-        const [h, min, s] = timePart.split(':').map(Number);
+      const startTimePart = startParsed.dateTime!.split('T')[1] || '09:00:00';
+      const occStartDateTime = `${occDate}T${startTimePart}`;
+      const hasExplicitEndTime = Boolean(endTimeStr && endTimeStr.trim().length > 0);
+      const endParsedOnOcc = hasExplicitEndTime
+        ? parseSmartsheetDateTime(occDate, endTimeStr, 10, 0, false)
+        : null;
+
+      let occEndDateTime: string;
+      if (endParsedOnOcc?.hasTime && endParsedOnOcc.dateTime) {
+        if (endParsedOnOcc.dateTime <= occStartDateTime) {
+          // Overnight occurrence ends the following day
+          const endTimePart = endParsedOnOcc.dateTime.split('T')[1] || startTimePart;
+          occEndDateTime = `${addDaysToDateString(occDate, 1)}T${endTimePart}`;
+        } else {
+          occEndDateTime = endParsedOnOcc.dateTime;
+        }
+      } else {
+        const [h, min, s] = startTimePart.split(':').map(Number);
         let endH = (h || 0) + 1;
-        let endDatePart = datePart;
+        let endDatePart = occDate;
         if (endH >= 24) {
           endH -= 24;
-          endDatePart = addDaysToDateString(datePart, 1);
+          endDatePart = addDaysToDateString(occDate, 1);
         }
-        endDateTime = `${endDatePart}T${String(endH).padStart(2, '0')}:${String(min || 0).padStart(2, '0')}:${String(s || 0).padStart(2, '0')}`;
-      } else {
-        endDateTime = startParsed.dateTime;
+        occEndDateTime = `${endDatePart}T${String(endH).padStart(2, '0')}:${String(min || 0).padStart(2, '0')}:${String(s || 0).padStart(2, '0')}`;
       }
-    }
 
-    event = {
-      summary: title,
-      start: { dateTime: startParsed.dateTime!, timeZone: timezone },
-      end: { dateTime: endDateTime!, timeZone: timezone },
-    };
+      event = {
+        summary: title,
+        start: { dateTime: occStartDateTime, timeZone: timezone },
+        end: { dateTime: occEndDateTime, timeZone: timezone },
+        recurrence: [rrule],
+      };
+    }
+  } else {
+    const endParsed = parseSmartsheetDateTime(endDateStr || startDateStr, endTimeStr, 10, 0, fallbackToAllDay);
+
+    if (startParsed.isAllDay) {
+      // All-day event: end.date is exclusive in Google Calendar API
+      let endDateOnly = endParsed?.dateOnly || startParsed.dateOnly;
+      if (endDateOnly <= startParsed.dateOnly) {
+        endDateOnly = addDaysToDateString(startParsed.dateOnly, 1);
+      } else {
+        // In Smartsheet, a date range like 01/05/27 to 01/07/27 is inclusive.
+        // In Google Calendar API, end.date is exclusive. So add 1 day to make it cover through the end date.
+        endDateOnly = addDaysToDateString(endDateOnly, 1);
+      }
+      event = {
+        summary: title,
+        start: { date: startParsed.dateOnly, timeZone: timezone },
+        end: { date: endDateOnly, timeZone: timezone },
+      };
+    } else {
+      // Timed event: both start and end MUST be dateTime for Google Calendar
+      let endDateTime = endParsed?.hasTime && endParsed?.dateTime ? endParsed.dateTime : undefined;
+      const startTimeMs = new Date(startParsed.dateTime!).getTime();
+      if (!endDateTime || new Date(endDateTime).getTime() <= startTimeMs) {
+        // Default to 1 hour after start if no valid end time is specified
+        const [datePart, timePart] = startParsed.dateTime!.split('T');
+        if (timePart) {
+          const [h, min, s] = timePart.split(':').map(Number);
+          let endH = (h || 0) + 1;
+          let endDatePart = datePart;
+          if (endH >= 24) {
+            endH -= 24;
+            endDatePart = addDaysToDateString(datePart, 1);
+          }
+          endDateTime = `${endDatePart}T${String(endH).padStart(2, '0')}:${String(min || 0).padStart(2, '0')}:${String(s || 0).padStart(2, '0')}`;
+        } else {
+          endDateTime = startParsed.dateTime;
+        }
+      }
+
+      event = {
+        summary: title,
+        start: { dateTime: startParsed.dateTime!, timeZone: timezone },
+        end: { dateTime: endDateTime!, timeZone: timezone },
+      };
+    }
   }
 
   const description = getCellValue(columnMapping.description);
@@ -365,7 +584,18 @@ function mapRowToEventStandard(
     event.colorId = resolvedColorId;
   }
 
-  return sanitizeCalendarEventRange(event, timezone);
+  return { event: sanitizeCalendarEventRange(event, timezone) };
+}
+
+/**
+ * Standard algorithmic row mapper.
+ */
+function mapRowToEventStandard(
+  row: any,
+  columnMapping: ColumnMapping,
+  timezone: string
+): CalendarEventData | null {
+  return mapRowToEventStandardInternal(row, columnMapping, timezone).event;
 }
 
 /**
@@ -457,14 +687,26 @@ export async function mapRowToEvent(
   let event: CalendarEventData | null = null;
   if (!time && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})?$/.test(start) && !endTime) {
     const normalize = (v: string) => v.replace(/(T\d{2}:\d{2})(?=Z|[+-]|$)/, '$1:00');
-    const startTime = normalize(start);
-    const end = endDate ? normalize(endDate) : new Date(Date.parse(/Z$|[+-]\d{2}:\d{2}$/.test(startTime) ? startTime : startTime + 'Z') + 3600000).toISOString().replace('.000Z', /Z$|[+-]\d{2}:\d{2}$/.test(startTime) ? 'Z' : '');
-    event = validateAiEvent({ ...mapRowToEventStandard(row, columnMapping, timezone), summary: title, start: { dateTime: startTime }, end: { dateTime: end } }, timezone);
+    const rec = resolveRecurrenceSpec(row, columnMapping, start.slice(0, 10));
+    if (rec.active && !rec.hasOccurrence) return null;
+    const baseStandard = mapRowToEventStandard(row, columnMapping, timezone);
+    if (rec.active && rec.hasOccurrence && rec.firstOccurrenceDate && rec.endDateOnly && rec.byDays) {
+      const startTime = normalize(rec.firstOccurrenceDate + start.slice(10));
+      const end = new Date(Date.parse(/Z$|[+-]\d{2}:\d{2}$/.test(startTime) ? startTime : startTime + 'Z') + 3600000).toISOString().replace('.000Z', /Z$|[+-]\d{2}:\d{2}$/.test(startTime) ? 'Z' : '');
+      const rrule = buildWeeklyRRule(rec.byDays, rec.endDateOnly, false, timezone);
+      event = validateAiEvent({ ...baseStandard, summary: title, start: { dateTime: startTime }, end: { dateTime: end }, recurrence: [rrule] }, timezone);
+    } else {
+      const startTime = normalize(start);
+      const end = endDate ? normalize(endDate) : new Date(Date.parse(/Z$|[+-]\d{2}:\d{2}$/.test(startTime) ? startTime : startTime + 'Z') + 3600000).toISOString().replace('.000Z', /Z$|[+-]\d{2}:\d{2}$/.test(startTime) ? 'Z' : '');
+      event = validateAiEvent({ ...baseStandard, summary: title, start: { dateTime: startTime }, end: { dateTime: end } }, timezone);
+    }
   } else {
     // Try standard algorithmic parsing first (covers ISO dates, US dates, all-day, timed)
-    const standardEvent = mapRowToEventStandard(row, columnMapping, timezone);
-    if (standardEvent) {
-      event = standardEvent;
+    const standardResult = mapRowToEventStandardInternal(row, columnMapping, timezone);
+    if (standardResult.event) {
+      event = standardResult.event;
+    } else if (standardResult.skipAi) {
+      return null;
     } else {
       event = await curateEventWithGroq(row, columnMapping, timezone);
     }
