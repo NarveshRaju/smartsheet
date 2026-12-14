@@ -124,24 +124,29 @@ async function executeFullSync(configId: string): Promise<SyncResult> {
         await renew();
         const cid = String(candidateRow.id);
         const rec = recordMap.get(cid);
-        const expRes = await reconcileRecurringRowExpansion(
-          userId,
-          sheetId,
-          candidateRow,
-          configMapping,
-          rec,
-          workingRows,
-          {
-            addSheetRows: syncDependencies.smartsheet.addSheetRows,
-            deleteSheetRows: syncDependencies.smartsheet.deleteSheetRows,
+        try {
+          const expRes = await reconcileRecurringRowExpansion(
+            userId,
+            sheetId,
+            candidateRow,
+            configMapping,
+            rec,
+            workingRows,
+            {
+              addSheetRows: syncDependencies.smartsheet.addSheetRows,
+              deleteSheetRows: syncDependencies.smartsheet.deleteSheetRows,
+            }
+          );
+          for (const delId of expRes.deletedRowIds) deletedChildIds.add(delId);
+          if (expRes.createdRows.length > 0) newlyCreatedChildRows.push(...expRes.createdRows);
+          if (expRes.isExpandedTemplate && expRes.nextExpansionState) {
+            expandedTemplates.set(cid, expRes.nextExpansionState);
+          } else if (rec && (rec as any).recurringExpansion && !expRes.scopeWarning) {
+            clearedExpansions.add(cid);
           }
-        );
-        for (const delId of expRes.deletedRowIds) deletedChildIds.add(delId);
-        if (expRes.createdRows.length > 0) newlyCreatedChildRows.push(...expRes.createdRows);
-        if (expRes.isExpandedTemplate && expRes.nextExpansionState) {
-          expandedTemplates.set(cid, expRes.nextExpansionState);
-        } else if (rec && (rec as any).recurringExpansion && !expRes.scopeWarning) {
-          clearedExpansions.add(cid);
+        } catch (expErr: any) {
+          const detail = expErr.response?.data?.message || expErr.message;
+          logger.warn(`Recurring Smartsheet expansion failed for row ${cid} (${detail}); keeping calendar sync`);
         }
       }
 

@@ -168,11 +168,13 @@ router.get('/smartsheet/callback', async (req: Request, res: Response) => {
         accessToken: encrypt(tokenData.access_token),
         refreshToken: tokenData.refresh_token ? encrypt(tokenData.refresh_token) : null,
         tokenExpiresAt: new Date(Date.now() + tokenData.expires_in * 1000),
+        scopes: 'READ_SHEETS WRITE_SHEETS ADMIN_WEBHOOKS',
       },
       update: {
         accessToken: encrypt(tokenData.access_token),
         refreshToken: tokenData.refresh_token ? encrypt(tokenData.refresh_token) : undefined,
         tokenExpiresAt: new Date(Date.now() + tokenData.expires_in * 1000),
+        scopes: 'READ_SHEETS WRITE_SHEETS ADMIN_WEBHOOKS',
       },
     });
 
@@ -196,7 +198,7 @@ router.get('/status', async (req: Request, res: Response) => {
 
     const accounts = await prisma.oAuthAccount.findMany({
       where: { userId },
-      select: { provider: true, providerAccountId: true, tokenExpiresAt: true },
+      select: { provider: true, providerAccountId: true, tokenExpiresAt: true, scopes: true },
     });
 
     const user = await prisma.user.findUnique({
@@ -214,6 +216,7 @@ router.get('/status', async (req: Request, res: Response) => {
       googleExpiry: google?.tokenExpiresAt,
       smartsheet: !!smartsheet,
       smartsheetExpiry: smartsheet?.tokenExpiresAt,
+      smartsheetWriteEnabled: Boolean(smartsheet?.scopes?.includes('WRITE_SHEETS')),
     });
   } catch (error: any) {
     logger.error(`Auth status error: ${error.message}`);

@@ -655,28 +655,43 @@ test('recurringExpansion builds Smartsheet occurrence cells without endDate/recu
   const row = {
     id: '900',
     cells: {
-      '1': { value: 'Staff Prayer' },
+      '1': { value: 'Staff Prayer', objectValue: 'Staff Prayer' },
       '2': { value: '2026-12-01' },
       '3': { value: '2026-12-10' },
-      '4': { objectValue: { objectType: 'TEXT', value: 'Room B' }, value: 'Room B' },
+      '4': { objectValue: { objectType: 'MULTI_PICKLIST', values: ['Room B'] } },
       '5': { value: true },
       '6': { value: 'Tuesday, Thursday' },
       '7': { value: '#UNPARSEABLE', hasFormula: true },
       '8': { value: 'auto-1', isSystem: true },
       '9': { value: 'Keep Extra Field' },
+      '10': { objectValue: false, value: false },
+      '11': {
+        objectValue: {
+          objectType: 'MULTI_CONTACT',
+          values: [{ objectType: 'CONTACT', email: 'user@example.com', name: 'Test User', imageId: 'g:123' }],
+        },
+      },
     },
   };
 
   const built = buildOccurrenceCells(row, mapping, '2026-12-03');
   const byCol = new Map(built.map((c) => [c.columnId, c]));
   assert.equal(byCol.get(1)?.value, 'Staff Prayer');
+  assert.equal(byCol.get(1)?.objectValue, undefined, 'primitive string objectValue must serialize via value');
   assert.equal(byCol.get(2)?.value, '2026-12-03');
   assert.equal(byCol.has(3), false, 'endDate excluded');
+  assert.deepEqual(byCol.get(4)?.objectValue, { objectType: 'MULTI_PICKLIST', values: ['Room B'] });
   assert.equal(byCol.has(5), false, 'recurring excluded');
   assert.equal(byCol.has(6), false, 'recurringOccurrence excluded');
   assert.equal(byCol.has(7), false, 'formula column excluded');
   assert.equal(byCol.has(8), false, 'system column excluded');
   assert.equal(byCol.get(9)?.value, 'Keep Extra Field');
+  assert.equal(byCol.get(10)?.value, false);
+  assert.equal(byCol.get(10)?.objectValue, undefined);
+  assert.deepEqual(byCol.get(11)?.objectValue, {
+    objectType: 'MULTI_CONTACT',
+    values: [{ objectType: 'CONTACT', email: 'user@example.com', name: 'Test User' }],
+  });
 
   // Scope error (403) falls back safely without throwing
   const scopeFallback = await reconcileRecurringRowExpansion('u1', 's1', row, mapping, null, [row], {

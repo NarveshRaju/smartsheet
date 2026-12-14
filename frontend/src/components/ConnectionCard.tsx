@@ -7,6 +7,7 @@ interface ConnectionCardProps {
   label: string;
   description: string;
   expiry?: string;
+  needsWriteUpgrade?: boolean;
   onDisconnected?: () => void;
 }
 
@@ -16,6 +17,7 @@ export default function ConnectionCard({
   label,
   description,
   expiry,
+  needsWriteUpgrade,
   onDisconnected,
 }: ConnectionCardProps) {
   const [disconnecting, setDisconnecting] = useState(false);
@@ -57,6 +59,11 @@ export default function ConnectionCard({
             Token expires: {new Date(expiry).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}
           </span>
         )}
+        {connected && needsWriteUpgrade && (
+          <span className="token-expiry" style={{ color: '#b45309', fontWeight: 600 }}>
+            ⚠️ Write permission needed to add recurring rows to Smartsheet
+          </span>
+        )}
       </div>
       <div className="connection-action" style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', alignItems: 'flex-end' }}>
         {connected ? (
@@ -65,6 +72,15 @@ export default function ConnectionCard({
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12" /></svg>
               Connected
             </div>
+            {needsWriteUpgrade && (
+              <button
+                className="btn btn-warning btn-xs"
+                onClick={handleConnect}
+                title="Re-authorize Smartsheet with sheet write permissions"
+              >
+                🔓 Grant Write Access
+              </button>
+            )}
             <button
               className="btn btn-outline-danger btn-xs"
               onClick={handleDisconnect}

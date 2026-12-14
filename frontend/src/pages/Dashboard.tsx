@@ -115,6 +115,7 @@ export default function Dashboard() {
             label="Smartsheet"
             description="Access sheets, extract schedules, and receive live webhooks"
             expiry={authStatus?.smartsheetExpiry}
+            needsWriteUpgrade={Boolean(authStatus?.smartsheet && !authStatus?.smartsheetWriteEnabled)}
             onDisconnected={loadData}
           />
         </div>

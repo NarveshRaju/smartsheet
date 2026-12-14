@@ -34,6 +34,23 @@ function getCellText(cell: any): string {
   return String(cell.value ?? cell.displayValue ?? '').trim();
 }
 
+function sanitizeObjectValue(obj: any): any {
+  if (!obj || typeof obj !== 'object' || typeof obj.objectType !== 'string') return undefined;
+  if (obj.objectType === 'CONTACT') {
+    const clean: any = { objectType: 'CONTACT' };
+    if (obj.email) clean.email = obj.email;
+    if (obj.name) clean.name = obj.name;
+    return clean;
+  }
+  if (obj.objectType === 'MULTI_CONTACT' && Array.isArray(obj.values)) {
+    return {
+      objectType: 'MULTI_CONTACT',
+      values: obj.values.map((v: any) => sanitizeObjectValue(v)).filter(Boolean),
+    };
+  }
+  return obj;
+}
+
 export function buildOccurrenceCells(
   row: any,
   mapping: ColumnMapping,
@@ -59,14 +76,23 @@ export function buildOccurrenceCells(
       continue;
     }
 
-    if (cell?.objectValue !== undefined && cell.objectValue !== null) {
-      cellsPayload.push({ columnId: numColId, objectValue: cell.objectValue, ...formatProp });
+    // Only complex Smartsheet objects (objectType present, e.g. MULTI_PICKLIST, CONTACT, MULTI_CONTACT) use objectValue.
+    // Primitive objectValue entries (strings, booleans, numbers) returned by Smartsheet level=2 must be sent via `value`.
+    const structuredObj = sanitizeObjectValue(cell?.objectValue);
+    if (structuredObj && !['DATE', 'DATETIME', 'ABSTRACT_DATETIME'].includes(structuredObj.objectType)) {
+      cellsPayload.push({ columnId: numColId, objectValue: structuredObj, ...formatProp });
       continue;
     }
 
-    if (cell?.value !== undefined && cell.value !== null && cell.value !== '') {
-      if (typeof cell.value === 'string' && FORMULA_ERROR_RE.test(cell.value)) continue;
-      cellsPayload.push({ columnId: numColId, value: cell.value, ...formatProp });
+    const rawVal = cell?.value !== undefined && cell?.value !== null && cell?.value !== ''
+      ? cell.value
+      : typeof cell?.objectValue === 'string' || typeof cell?.objectValue === 'number' || typeof cell?.objectValue === 'boolean'
+        ? cell.objectValue
+        : undefined;
+
+    if (rawVal !== undefined) {
+      if (typeof rawVal === 'string' && FORMULA_ERROR_RE.test(rawVal)) continue;
+      cellsPayload.push({ columnId: numColId, value: rawVal, ...formatProp });
       continue;
     }
 

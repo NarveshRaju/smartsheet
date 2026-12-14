@@ -5,6 +5,7 @@ export interface AuthStatus {
   googleExpiry?: string;
   smartsheet: boolean;
   smartsheetExpiry?: string;
+  smartsheetWriteEnabled?: boolean;
 }
 
 export interface Sheet {
