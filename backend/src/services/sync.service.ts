@@ -5,7 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from './db.js';
 import * as googleService from './google.service.js';
 import * as smartsheetService from './smartsheet.service.js';
-import { mapRowToEvent } from './eventParser.js';
+import { mapRowToEvent, isRecurringChecked } from './eventParser.js';
+import { reconcileRecurringRowExpansion, type RecurringExpansionState } from './recurringExpansion.js';
 import { eventFingerprint, sameEvent, inputHash, stableEventId } from '../utils/eventIdentity.js';
 import { env } from '../config/env.js';
 import { logger } from '../utils/logger.js';
@@ -105,15 +106,63 @@ async function executeFullSync(configId: string): Promise<SyncResult> {
       }
     }
     for (const candidates of bySource.values()) candidates.sort((a, b) => a.id!.localeCompare(b.id!));
+    let workingRows = [...rows];
+    const configMapping = (config.columnMapping || {}) as ColumnMapping;
+    const expandedTemplates = new Map<string, RecurringExpansionState>();
+    const clearedExpansions = new Set<string>();
+
+    if (configMapping.recurring?.trim() && configMapping.recurringOccurrence?.trim() && configMapping.endDate?.trim()) {
+      const expansionCandidates = workingRows.filter((r: any) => {
+        const rec = recordMap.get(String(r.id)) as any;
+        return isRecurringChecked(r.cells?.[configMapping.recurring!]) || Boolean(rec?.recurringExpansion);
+      });
+
+      const deletedChildIds = new Set<string>();
+      const newlyCreatedChildRows: any[] = [];
+
+      for (const candidateRow of expansionCandidates) {
+        await renew();
+        const cid = String(candidateRow.id);
+        const rec = recordMap.get(cid);
+        const expRes = await reconcileRecurringRowExpansion(
+          userId,
+          sheetId,
+          candidateRow,
+          configMapping,
+          rec,
+          workingRows,
+          {
+            addSheetRows: syncDependencies.smartsheet.addSheetRows,
+            deleteSheetRows: syncDependencies.smartsheet.deleteSheetRows,
+          }
+        );
+        for (const delId of expRes.deletedRowIds) deletedChildIds.add(delId);
+        if (expRes.createdRows.length > 0) newlyCreatedChildRows.push(...expRes.createdRows);
+        if (expRes.isExpandedTemplate && expRes.nextExpansionState) {
+          expandedTemplates.set(cid, expRes.nextExpansionState);
+        } else if (rec && (rec as any).recurringExpansion && !expRes.scopeWarning) {
+          clearedExpansions.add(cid);
+        }
+      }
+
+      if (deletedChildIds.size > 0) {
+        workingRows = workingRows.filter((r: any) => !deletedChildIds.has(String(r.id)));
+      }
+      if (newlyCreatedChildRows.length > 0) {
+        workingRows.push(...newlyCreatedChildRows);
+      }
+      progress.total = workingRows.length;
+    }
+
     const reconciled = new Map<string, ReconciledRow>();
     const removedIds = new Set<string>();
     const claimed = new Set<string>();
     // Reserve saved links before iterating so an earlier row cannot adopt a later row's event.
     const reserved = new Map(records.filter(r => r.googleEventId && r.syncStatus !== 'deleted').map(r => [r.googleEventId!, r.smartsheetRowId]));
-    const rowIds = new Set(rows.map((r: any) => String(r.id)));
+    const rowIds = new Set(workingRows.map((r: any) => String(r.id)));
     // Quota-deferred rows retain priority over rows that consumed an AI attempt and failed.
-    rows.sort((a: any, b: any) => (recordMap.get(String(a.id))?.retryCount || 0) - (recordMap.get(String(b.id))?.retryCount || 0));
-    for (const row of rows) {
+    workingRows.sort((a: any, b: any) => (recordMap.get(String(a.id))?.retryCount || 0) - (recordMap.get(String(b.id))?.retryCount || 0));
+    for (const row of workingRows) {
       await renew();
       const rowId = String(row.id);
       const record = recordMap.get(rowId);
@@ -125,6 +174,47 @@ async function executeFullSync(configId: string): Promise<SyncResult> {
         continue;
       }
       try {
+        if (expandedTemplates.has(rowId)) {
+          const expansionState = expandedTemplates.get(rowId)!;
+          const prevExpansion = (record as any)?.recurringExpansion;
+          const linked = record?.googleEventId ? byId.get(record.googleEventId) : undefined;
+          const linkedTags = linked?.extendedProperties?.private;
+          const target = linked && !linked.recurringEventId && !claimed.has(linked.id!) &&
+            ((!linkedTags?.smartsheetRowId && !linkedTags?.smartsheetSheetId && !linked.recurrence) || (linkedTags?.smartsheetRowId === rowId && linkedTags.smartsheetSheetId === sheetId))
+            ? linked : bySource.get(rowId)?.find(e => !claimed.has(e.id!));
+
+          if (target?.id && !claimed.has(target.id)) {
+            claimed.add(target.id);
+            await syncDependencies.google.deleteEvent(userId, calendarId, target.id, target.etag || undefined);
+            removedIds.add(target.id);
+            result.deleted++;
+          }
+
+          const expansionSame = JSON.stringify(prevExpansion || null) === JSON.stringify(expansionState);
+          if (!(record?.syncStatus === 'synced' && record.inputHash === hash && !record.googleEventId && expansionSame && !target?.id)) {
+            const expandedData = {
+              googleEventId: null,
+              syncStatus: 'synced',
+              syncAction: 'expanded',
+              lastSyncedAt: new Date(),
+              lastError: null,
+              retryCount: 0,
+              nextRetryAt: null,
+              inputHash: hash,
+              parsedEvent: null,
+              rowData: JSON.parse(JSON.stringify(row)),
+              recurringExpansion: JSON.parse(JSON.stringify(expansionState)),
+            };
+            await syncDependencies.db.syncRecord.upsert({
+              where: { syncConfigId_smartsheetRowId: { syncConfigId: configId, smartsheetRowId: rowId } },
+              create: { syncConfigId: configId, smartsheetRowId: rowId, ...expandedData },
+              update: expandedData,
+            });
+          }
+          reconciled.set(rowId, null);
+          continue;
+        }
+
         const eventData = record?.inputHash === hash && record.parsedEvent
           ? record.parsedEvent as unknown as CalendarEventData
           : await syncDependencies.parse(row, config.columnMapping as ColumnMapping, timezone);
@@ -183,10 +273,13 @@ async function executeFullSync(configId: string): Promise<SyncResult> {
           result.created++;
           action = 'create';
         }
-        const data = { googleEventId: eventId, syncStatus: 'synced', syncAction: action,
+        const data: any = { googleEventId: eventId, syncStatus: 'synced', syncAction: action,
           lastSyncedAt: new Date(), lastError: null, retryCount: 0, nextRetryAt: null, inputHash: hash,
           parsedEvent: JSON.parse(JSON.stringify(eventData)),
           rowData: JSON.parse(JSON.stringify(row)) };
+        if (clearedExpansions.has(rowId) || (record as any)?.recurringExpansion) {
+          data.recurringExpansion = null;
+        }
         await syncDependencies.db.syncRecord.upsert({
           where: { syncConfigId_smartsheetRowId: { syncConfigId: configId, smartsheetRowId: rowId } },
           create: { syncConfigId: configId, smartsheetRowId: rowId, ...data }, update: data,
@@ -285,6 +378,81 @@ export async function syncTargetRows(
   const timezone = await syncDependencies.google.getCalendarTimezone(userId, calendarId);
 
   const result = { updated: 0, created: 0, deleted: 0, failed: 0 };
+  const configMapping = (config.columnMapping || {}) as ColumnMapping;
+
+  const syncSingleRowToCalendar = async (row: any, record: any, clearExpansion = false) => {
+    const rowId = String(row.id);
+    const eventData = await syncDependencies.parse(row, configMapping, timezone);
+
+    if (!eventData || eventData.status === 'cancelled') {
+      if (record?.googleEventId && record.syncStatus !== 'deleted') {
+        await syncDependencies.google.deleteEvent(userId, calendarId, record.googleEventId);
+        await syncDependencies.db.syncRecord.update({
+          where: { id: record.id },
+          data: { syncStatus: 'deleted', syncAction: 'delete', lastSyncedAt: new Date(), lastError: null },
+        });
+        result.deleted++;
+      }
+      return;
+    }
+
+    const hash = inputHash(row, config.columnMapping, timezone);
+    const hasColorMapping = Boolean(configMapping.color && configMapping.color.trim());
+    let desiredColorId = eventData.colorId;
+    if (!hasColorMapping && (record?.parsedEvent as any)?.colorId) {
+      desiredColorId = null;
+    }
+    const desired: CalendarEventData = {
+      ...eventData,
+      colorId: desiredColorId,
+      extendedProperties: {
+        private: {
+          smartsheetSheetId: sheetId,
+          smartsheetRowId: rowId,
+        },
+      },
+    };
+
+    if (record?.googleEventId) {
+      await syncDependencies.google.updateEvent(userId, calendarId, record.googleEventId, desired);
+      result.updated++;
+      const data: any = {
+        syncStatus: 'synced',
+        syncAction: 'update',
+        lastSyncedAt: new Date(),
+        lastError: null,
+        retryCount: 0,
+        nextRetryAt: null,
+        inputHash: hash,
+        parsedEvent: JSON.parse(JSON.stringify(eventData)),
+        rowData: JSON.parse(JSON.stringify(row)),
+      };
+      if (clearExpansion || record?.recurringExpansion) data.recurringExpansion = null;
+      await syncDependencies.db.syncRecord.update({ where: { id: record.id }, data });
+    } else {
+      const eventId = await syncDependencies.google.createEvent(userId, calendarId, desired, stableEventId(sheetId, rowId));
+      result.created++;
+      const data: any = {
+        googleEventId: eventId,
+        syncStatus: 'synced',
+        syncAction: 'create',
+        lastSyncedAt: new Date(),
+        lastError: null,
+        retryCount: 0,
+        nextRetryAt: null,
+        inputHash: hash,
+        parsedEvent: JSON.parse(JSON.stringify(eventData)),
+        rowData: JSON.parse(JSON.stringify(row)),
+      };
+      if (clearExpansion) data.recurringExpansion = null;
+      await syncDependencies.db.syncRecord.upsert({
+        where: { syncConfigId_smartsheetRowId: { syncConfigId: configId, smartsheetRowId: rowId } },
+        create: { syncConfigId: configId, smartsheetRowId: rowId, ...data },
+        update: data,
+      });
+    }
+    logger.info(`⚡ Fast sync updated row ${rowId} (colorId: ${eventData.colorId ?? 'default'})`);
+  };
 
   for (const rowId of rowIds) {
     try {
@@ -308,81 +476,75 @@ export async function syncTargetRows(
         continue;
       }
 
-      // 2. Parse event data
-      const eventData = await syncDependencies.parse(row, config.columnMapping as ColumnMapping, timezone);
+      // 2. Handle recurring Smartsheet expansion if configured
+      let clearedExpansion = false;
+      if (
+        configMapping.recurring?.trim() &&
+        configMapping.recurringOccurrence?.trim() &&
+        configMapping.endDate?.trim() &&
+        (isRecurringChecked(row.cells?.[configMapping.recurring]) || (record as any)?.recurringExpansion)
+      ) {
+        const expRes = await reconcileRecurringRowExpansion(
+          userId,
+          sheetId,
+          row,
+          configMapping,
+          record,
+          [],
+          {
+            addSheetRows: syncDependencies.smartsheet.addSheetRows,
+            deleteSheetRows: syncDependencies.smartsheet.deleteSheetRows,
+          }
+        );
 
-      // If invalid/cancelled or missing required date
-      if (!eventData || eventData.status === 'cancelled') {
-        if (record?.googleEventId && record.syncStatus !== 'deleted') {
-          await syncDependencies.google.deleteEvent(userId, calendarId, record.googleEventId);
-          await syncDependencies.db.syncRecord.update({
-            where: { id: record.id },
-            data: { syncStatus: 'deleted', syncAction: 'delete', lastSyncedAt: new Date(), lastError: null },
+        for (const delId of expRes.deletedRowIds) {
+          const delRec = await syncDependencies.db.syncRecord.findUnique({
+            where: { syncConfigId_smartsheetRowId: { syncConfigId: configId, smartsheetRowId: delId } },
           });
-          result.deleted++;
+          if (delRec?.googleEventId && delRec.syncStatus !== 'deleted') {
+            await syncDependencies.google.deleteEvent(userId, calendarId, delRec.googleEventId);
+            await syncDependencies.db.syncRecord.update({
+              where: { id: delRec.id },
+              data: { syncStatus: 'deleted', syncAction: 'delete', lastSyncedAt: new Date(), lastError: null },
+            });
+            result.deleted++;
+          }
         }
-        continue;
+
+        if (expRes.isExpandedTemplate && expRes.nextExpansionState) {
+          if (record?.googleEventId && record.syncStatus !== 'deleted') {
+            await syncDependencies.google.deleteEvent(userId, calendarId, record.googleEventId);
+            result.deleted++;
+          }
+          const hash = inputHash(row, config.columnMapping, timezone);
+          const expandedData = {
+            googleEventId: null,
+            syncStatus: 'synced',
+            syncAction: 'expanded',
+            lastSyncedAt: new Date(),
+            lastError: null,
+            retryCount: 0,
+            nextRetryAt: null,
+            inputHash: hash,
+            parsedEvent: null,
+            rowData: JSON.parse(JSON.stringify(row)),
+            recurringExpansion: JSON.parse(JSON.stringify(expRes.nextExpansionState)),
+          };
+          await syncDependencies.db.syncRecord.upsert({
+            where: { syncConfigId_smartsheetRowId: { syncConfigId: configId, smartsheetRowId: rowId } },
+            create: { syncConfigId: configId, smartsheetRowId: rowId, ...expandedData },
+            update: expandedData,
+          });
+          for (const childRow of expRes.createdRows) {
+            await syncSingleRowToCalendar(childRow, null);
+          }
+          continue;
+        }
+        clearedExpansion = Boolean((record as any)?.recurringExpansion && !expRes.scopeWarning);
       }
 
-      const hash = inputHash(row, config.columnMapping, timezone);
-      const mapping = config.columnMapping as ColumnMapping | null;
-      const hasColorMapping = Boolean(mapping?.color && mapping.color.trim());
-      let desiredColorId = eventData.colorId;
-      if (!hasColorMapping && (record?.parsedEvent as any)?.colorId) {
-        desiredColorId = null;
-      }
-      const desired: CalendarEventData = {
-        ...eventData,
-        colorId: desiredColorId,
-        extendedProperties: {
-          private: {
-            smartsheetSheetId: sheetId,
-            smartsheetRowId: rowId,
-          },
-        },
-      };
-
-      if (record?.googleEventId) {
-        // Fast PATCH directly to Google Calendar with updated colorId & fields
-        await syncDependencies.google.updateEvent(userId, calendarId, record.googleEventId, desired);
-        result.updated++;
-        const data = {
-          syncStatus: 'synced',
-          syncAction: 'update',
-          lastSyncedAt: new Date(),
-          lastError: null,
-          retryCount: 0,
-          nextRetryAt: null,
-          inputHash: hash,
-          parsedEvent: JSON.parse(JSON.stringify(eventData)),
-          rowData: JSON.parse(JSON.stringify(row)),
-        };
-        await syncDependencies.db.syncRecord.update({
-          where: { id: record.id },
-          data,
-        });
-      } else {
-        const eventId = await syncDependencies.google.createEvent(userId, calendarId, desired, stableEventId(sheetId, rowId));
-        result.created++;
-        const data = {
-          googleEventId: eventId,
-          syncStatus: 'synced',
-          syncAction: 'create',
-          lastSyncedAt: new Date(),
-          lastError: null,
-          retryCount: 0,
-          nextRetryAt: null,
-          inputHash: hash,
-          parsedEvent: JSON.parse(JSON.stringify(eventData)),
-          rowData: JSON.parse(JSON.stringify(row)),
-        };
-        await syncDependencies.db.syncRecord.upsert({
-          where: { syncConfigId_smartsheetRowId: { syncConfigId: configId, smartsheetRowId: rowId } },
-          create: { syncConfigId: configId, smartsheetRowId: rowId, ...data },
-          update: data,
-        });
-      }
-      logger.info(`⚡ Fast sync updated row ${rowId} (colorId: ${eventData.colorId ?? 'default'})`);
+      // 3. Normal row sync
+      await syncSingleRowToCalendar(row, record, clearedExpansion);
     } catch (err: any) {
       result.failed++;
       logger.warn(`Fast sync row ${rowId} error: ${err.message}`);

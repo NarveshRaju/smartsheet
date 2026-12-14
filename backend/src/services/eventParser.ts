@@ -29,7 +29,7 @@ function isAllDayIndicator(val?: string): boolean {
   );
 }
 
-function parseDateComponents(dStr: string): { year: number; month: number; day: number } | null {
+export function parseDateComponents(dStr: string): { year: number; month: number; day: number } | null {
   if (!dStr || !dStr.trim()) return null;
   const s = dStr.trim();
 
@@ -371,7 +371,28 @@ export function resolveRecurrenceSpec(
   return { active: true, hasOccurrence: true, firstOccurrenceDate, endDateOnly, byDays };
 }
 
-function addDaysToDateString(dateStr: string, days: number): string {
+export function enumerateRecurringDates(
+  startDateOnly: string,
+  endDateOnly: string,
+  byDays: WeekdayCode[],
+  maxOccurrences: number = 366
+): string[] {
+  const dates: string[] = [];
+  if (!startDateOnly || !endDateOnly || endDateOnly < startDateOnly || byDays.length === 0) {
+    return dates;
+  }
+  let current = startDateOnly;
+  while (current <= endDateOnly && dates.length < maxOccurrences) {
+    const dow = new Date(`${current}T00:00:00Z`).getUTCDay();
+    if (byDays.includes(WEEKDAY_CODES[dow])) {
+      dates.push(current);
+    }
+    current = addDaysToDateString(current, 1);
+  }
+  return dates;
+}
+
+export function addDaysToDateString(dateStr: string, days: number): string {
   const [y, m, d] = dateStr.split('-').map(Number);
   const date = new Date(Date.UTC(y, m - 1, d));
   date.setUTCDate(date.getUTCDate() + days);

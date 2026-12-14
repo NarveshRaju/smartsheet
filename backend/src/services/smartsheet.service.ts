@@ -68,7 +68,7 @@ export function getSmartsheetAuthUrl(state: string): string {
     response_type: 'code',
     client_id: env.SMARTSHEET_CLIENT_ID,
     redirect_uri: env.SMARTSHEET_REDIRECT_URI,
-    scope: 'READ_SHEETS ADMIN_WEBHOOKS',
+    scope: 'READ_SHEETS WRITE_SHEETS ADMIN_WEBHOOKS',
     state,
   });
   return `https://app.smartsheet.com/b/authorize?${params.toString()}`;
@@ -120,6 +120,33 @@ export async function getSheetColumns(userId: string, sheetId: string) {
   });
 }
 
+function normalizeSmartsheetRow(row: any, columnById: Map<any, any>) {
+  const cells: Record<string, any> = {};
+  for (const cell of row.cells || []) {
+    const col: any = columnById.get(cell.columnId);
+    if (col) {
+      cells[col.id.toString()] = {
+        value: cell.value,
+        displayValue: cell.displayValue,
+        objectValue: cell.objectValue,
+        hasFormula: Boolean(cell.formula || col.formula),
+        isSystem: Boolean(col.systemColumnType),
+        columnType: col.type,
+        columnTitle: col.title,
+        format: cell.format || cell.conditionalFormat || (typeof cell.format === 'object' ? cell.format?.conditionalFormat : undefined),
+      };
+    }
+  }
+  return {
+    id: row.id.toString(),
+    rowNumber: row.rowNumber,
+    parentId: row.parentId ? row.parentId.toString() : undefined,
+    format: row.format || row.conditionalFormat || (typeof row.format === 'object' ? row.format?.conditionalFormat : undefined),
+    cells,
+    modifiedAt: row.modifiedAt,
+  };
+}
+
 export async function getSheetRows(userId: string, sheetId: string) {
   const token = await getAccessToken(userId);
   return withRetry(async () => {
@@ -133,27 +160,7 @@ export async function getSheetRows(userId: string, sheetId: string) {
     if (response.data.totalRowCount !== undefined && rows.length !== response.data.totalRowCount) throw new Error('Partial sheet response; refusing to reconcile deletions');
     const columnById = new Map(columns.map((c: any) => [c.id, c]));
 
-    return rows.map((row: any) => {
-      const cells: Record<string, any> = {};
-      for (const cell of row.cells || []) {
-        const col: any = columnById.get(cell.columnId);
-        if (col) {
-          cells[col.id.toString()] = {
-            value: cell.value,
-            displayValue: cell.displayValue,
-            columnTitle: col.title,
-            format: cell.format || cell.conditionalFormat || (typeof cell.format === 'object' ? cell.format?.conditionalFormat : undefined),
-          };
-        }
-      }
-      return {
-        id: row.id.toString(),
-        rowNumber: row.rowNumber,
-        format: row.format || row.conditionalFormat || (typeof row.format === 'object' ? row.format?.conditionalFormat : undefined),
-        cells,
-        modifiedAt: row.modifiedAt,
-      };
-    });
+    return rows.map((row: any) => normalizeSmartsheetRow(row, columnById));
   });
 }
 
@@ -168,26 +175,43 @@ export async function getRow(userId: string, sheetId: string, rowId: string) {
     const row = response.data.rows?.[0];
     if (!row) return null;
 
-    const cells: Record<string, any> = {};
-    for (const cell of row.cells || []) {
-      const col = columns.find((c: any) => c.id === cell.columnId);
-      if (col) {
-        cells[col.id.toString()] = {
-          value: cell.value,
-          displayValue: cell.displayValue,
-          columnTitle: col.title,
-          format: cell.format || cell.conditionalFormat || (typeof cell.format === 'object' ? cell.format?.conditionalFormat : undefined),
-        };
-      }
-    }
-    return {
-      id: row.id.toString(),
-      rowNumber: row.rowNumber,
-      format: row.format || row.conditionalFormat || (typeof row.format === 'object' ? row.format?.conditionalFormat : undefined),
-      cells,
-      modifiedAt: row.modifiedAt,
-    };
+    const columnById = new Map(columns.map((c: any) => [c.id, c]));
+    return normalizeSmartsheetRow(row, columnById);
   });
+}
+
+export async function addSheetRows(userId: string, sheetId: string, rowsToAdd: any[]): Promise<any[]> {
+  if (!rowsToAdd.length) return [];
+  const token = await getAccessToken(userId);
+  const client = apiClient(token);
+  const sheetRes = await withRetry(() => client.get(`/sheets/${sheetId}/columns`));
+  const columns = sheetRes.data.data || [];
+  const columnById = new Map(columns.map((c: any) => [c.id, c]));
+
+  const created: any[] = [];
+  for (let i = 0; i < rowsToAdd.length; i += 100) {
+    const chunk = rowsToAdd.slice(i, i + 100);
+    const response = await withRetry(() => client.post(`/sheets/${sheetId}/rows`, chunk));
+    const inserted = response.data?.result || [];
+    for (const r of inserted) {
+      created.push(normalizeSmartsheetRow(r, columnById));
+    }
+  }
+  return created;
+}
+
+export async function deleteSheetRows(userId: string, sheetId: string, rowIds: string[]): Promise<void> {
+  if (!rowIds.length) return;
+  const token = await getAccessToken(userId);
+  const client = apiClient(token);
+  for (let i = 0; i < rowIds.length; i += 100) {
+    const chunk = rowIds.slice(i, i + 100);
+    await withRetry(() =>
+      client.delete(`/sheets/${sheetId}/rows`, {
+        params: { ids: chunk.join(','), ignoreRowsNotFound: true },
+      })
+    );
+  }
 }
 
 export async function getCurrentUser(userId: string) {

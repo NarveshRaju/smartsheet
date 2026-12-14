@@ -98,6 +98,7 @@ test('getAllConfigsWithStats aggregates stats across multiple configurations', a
 
 import { parseColorToGoogleColorId, matchHexToGoogleColor, mapSmartsheetFormatToColor } from '../src/utils/colorMapper.js';
 import { mapRowToEvent, resolveRowColorId, isRecurringChecked, parseRecurringDays, resolveRecurrenceSpec } from '../src/services/eventParser.js';
+import { buildOccurrenceCells, reconcileRecurringRowExpansion } from '../src/services/recurringExpansion.js';
 import { sameEvent, inputHash } from '../src/utils/eventIdentity.js';
 import { buildCalendarPatch } from '../src/utils/calendarPatch.js';
 
@@ -640,4 +641,51 @@ test('multi-day events keep all-day spans when All-day, and repeat daily at star
   assert.equal(overnight.start.dateTime, '2026-12-15T22:00:00');
   assert.equal(overnight.end.dateTime, '2026-12-16T01:00:00');
   assert.deepEqual(overnight.recurrence, ['RRULE:FREQ=DAILY;UNTIL=20261217T235959Z']);
+});
+
+test('recurringExpansion builds Smartsheet occurrence cells without endDate/recurring/occ and handles missing scope gracefully', async () => {
+  const mapping = {
+    title: '1',
+    startDate: '2',
+    endDate: '3',
+    location: '4',
+    recurring: '5',
+    recurringOccurrence: '6',
+  };
+  const row = {
+    id: '900',
+    cells: {
+      '1': { value: 'Staff Prayer' },
+      '2': { value: '2026-12-01' },
+      '3': { value: '2026-12-10' },
+      '4': { objectValue: { objectType: 'TEXT', value: 'Room B' }, value: 'Room B' },
+      '5': { value: true },
+      '6': { value: 'Tuesday, Thursday' },
+      '7': { value: '#UNPARSEABLE', hasFormula: true },
+      '8': { value: 'auto-1', isSystem: true },
+      '9': { value: 'Keep Extra Field' },
+    },
+  };
+
+  const built = buildOccurrenceCells(row, mapping, '2026-12-03');
+  const byCol = new Map(built.map((c) => [c.columnId, c]));
+  assert.equal(byCol.get(1)?.value, 'Staff Prayer');
+  assert.equal(byCol.get(2)?.value, '2026-12-03');
+  assert.equal(byCol.has(3), false, 'endDate excluded');
+  assert.equal(byCol.has(5), false, 'recurring excluded');
+  assert.equal(byCol.has(6), false, 'recurringOccurrence excluded');
+  assert.equal(byCol.has(7), false, 'formula column excluded');
+  assert.equal(byCol.has(8), false, 'system column excluded');
+  assert.equal(byCol.get(9)?.value, 'Keep Extra Field');
+
+  // Scope error (403) falls back safely without throwing
+  const scopeFallback = await reconcileRecurringRowExpansion('u1', 's1', row, mapping, null, [row], {
+    addSheetRows: async () => {
+      const err: any = new Error('Forbidden');
+      err.response = { status: 403, data: { message: 'Insufficient scope WRITE_SHEETS' } };
+      throw err;
+    },
+  });
+  assert.equal(scopeFallback.isExpandedTemplate, false);
+  assert.ok(scopeFallback.scopeWarning?.includes('WRITE_SHEETS'));
 });

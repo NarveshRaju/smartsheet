@@ -60,6 +60,8 @@ function setup(rows: any[], events: any[] = [], records: any[] = [], customMappi
     },
   } as any;
   syncDependencies.smartsheet.getSheetRows = async () => rows;
+  syncDependencies.smartsheet.addSheetRows = undefined as any;
+  syncDependencies.smartsheet.deleteSheetRows = undefined as any;
   syncDependencies.google.getCalendarTimezone = async () => zone;
   syncDependencies.google.listCalendarEvents = async () => events;
   syncDependencies.google.createEvent = async (_u,_c,data,id) => { creates.push(data);events.push({id,...data});return id; };
@@ -342,4 +344,107 @@ test('integration: recurring row creates series, adopts owned series idempotentl
   assert.equal(r6.deleted, 1);
   assert.equal(events[0].status, 'cancelled');
   assert.equal(state.deletes.length, 1);
+});
+
+test('integration: recurring row expands into Smartsheet occurrence rows without endDate/recurring/occ and syncs 1-to-1 to Google Calendar', async () => {
+  const recMapping = {
+    title: '101',
+    startDate: '102',
+    startTime: '103',
+    endDate: '104',
+    endTime: '105',
+    location: '106',
+    recurring: '107',
+    recurringOccurrence: '108',
+  };
+  const parentRow: any = {
+    id: '5001',
+    cells: {
+      '101': { value: 'High School Service' },
+      '102': { value: '2026-12-01' }, // Tue
+      '103': { value: '7:00 PM' },
+      '104': { value: '2026-12-16' }, // Wed -> Wednesdays in range: Dec 2, Dec 9, Dec 16
+      '105': { value: '8:30 PM' },
+      '106': { value: 'SB all areas' },
+      '107': { value: true },
+      '108': { value: 'Wednesday' },
+      '109': { value: 'Wed', hasFormula: true },
+      '110': { value: '2026-12-01', isSystem: true },
+    },
+  };
+  const rows: any[] = [parentRow];
+  const events: any[] = [];
+  const state = setup(rows, events, [], recMapping);
+
+  let nextId = 6001;
+  let addCalls = 0;
+  let deleteCalls = 0;
+  syncDependencies.smartsheet.addSheetRows = async (_u, _s, payloads) => {
+    addCalls++;
+    const inserted = payloads.map((p) => {
+      const cells: Record<string, any> = {};
+      for (const c of p.cells) {
+        cells[String(c.columnId)] = { value: c.value, objectValue: c.objectValue };
+      }
+      const newRow = { id: String(nextId++), cells };
+      rows.push(newRow);
+      return newRow;
+    });
+    return inserted;
+  };
+  syncDependencies.smartsheet.deleteSheetRows = async (_u, _s, ids) => {
+    deleteCalls++;
+    for (const id of ids) {
+      const idx = rows.findIndex((r) => String(r.id) === id);
+      if (idx >= 0) rows.splice(idx, 1);
+    }
+  };
+
+  // 1. First sync: creates 3 Smartsheet child rows (Dec 2, Dec 9, Dec 16) and 3 GCal events
+  const r1 = await fullSync('config');
+  assert.equal(addCalls, 1);
+  assert.equal(rows.length, 4); // parent + 3 occurrences
+  assert.equal(r1.created, 3);
+  assert.equal(events.filter((e) => e.status !== 'cancelled').length, 3);
+
+  // Verify generated Smartsheet rows copied details EXCEPT endDate (104), recurring (107), recurringOcc (108), formula (109), system (110)
+  const childRows = rows.filter((r) => r.id !== '5001');
+  assert.deepEqual(childRows.map((r) => r.cells['102'].value), ['2026-12-02', '2026-12-09', '2026-12-16']);
+  for (const child of childRows) {
+    assert.equal(child.cells['101'].value, 'High School Service');
+    assert.equal(child.cells['103'].value, '7:00 PM');
+    assert.equal(child.cells['105'].value, '8:30 PM');
+    assert.equal(child.cells['106'].value, 'SB all areas');
+    assert.equal(child.cells['104'], undefined, 'endDate must be omitted on generated Smartsheet row');
+    assert.equal(child.cells['107'], undefined, 'recurring checkbox must be omitted on generated Smartsheet row');
+    assert.equal(child.cells['108'], undefined, 'recurringOccurrence must be omitted on generated Smartsheet row');
+    assert.equal(child.cells['109'], undefined, 'formula columns must be omitted');
+    assert.equal(child.cells['110'], undefined, 'system columns must be omitted');
+  }
+
+  // 2. Second sync: idempotent — 0 Smartsheet writes, 0 GCal writes
+  const r2 = await fullSync('config');
+  assert.equal(addCalls, 1);
+  assert.equal(deleteCalls, 0);
+  assert.equal(r2.created, 0);
+  assert.equal(r2.updated, 0);
+  assert.equal(r2.deleted, 0);
+
+  // 3. User deletes one generated child row manually (Dec 9) -> NOT recreated on next sync, and GCal event is removed
+  const dec9Idx = rows.findIndex((r) => r.cells['102']?.value === '2026-12-09');
+  rows.splice(dec9Idx, 1);
+  const r3 = await fullSync('config');
+  assert.equal(addCalls, 1, 'Manually deleted occurrence must not be re-added while recurring row unchanged');
+  assert.equal(r3.deleted, 1);
+  assert.equal(events.filter((e) => e.status !== 'cancelled').length, 2);
+
+  // 4. User changes day of week to Friday -> old generated rows deleted, new Friday rows (Dec 4, Dec 11) inserted
+  parentRow.cells['108'].value = 'Friday';
+  const r4 = await fullSync('config');
+  assert.equal(addCalls, 2);
+  assert.equal(deleteCalls, 1);
+  const fridayChildren = rows.filter((r) => r.id !== '5001');
+  assert.deepEqual(fridayChildren.map((r) => r.cells['102'].value), ['2026-12-04', '2026-12-11']);
+  assert.equal(r4.created, 2);
+  assert.equal(r4.deleted, 2);
 });

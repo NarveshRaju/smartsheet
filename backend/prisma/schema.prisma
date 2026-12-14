@@ -71,8 +71,9 @@ model SyncRecord {
   retryCount      Int               @default(0)
   failedInputHash String?
   inputHash       String?
-  parsedEvent     Json?
-  rowData         Json?
+  parsedEvent        Json?
+  rowData            Json?
+  recurringExpansion Json?
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
   syncConfig      SyncConfiguration @relation(fields: [syncConfigId], references: [id], onDelete: Cascade)
