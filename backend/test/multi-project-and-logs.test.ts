@@ -545,3 +545,99 @@ test('recurring feature: parses tick marks, weekdays, enforces endDate, and crea
   );
   assert.equal(reversedSpec.active, false);
 });
+
+test('multi-day events keep all-day spans when All-day, and repeat daily at start->end time when timed', async () => {
+  const timedMapping = {
+    title: 'title',
+    startDate: 'startDate',
+    startTime: 'startTime',
+    endDate: 'endDate',
+    endTime: 'endTime',
+  };
+
+  // 1. Multi-day with Start Time = "All-day event" -> normal multi-day all-day banner (no recurrence)
+  const multiAllDayRow = {
+    id: 'md-allday',
+    cells: {
+      title: { value: 'Winter Retreat' },
+      startDate: { value: '2026-12-15' },
+      startTime: { value: 'All-day event' },
+      endDate: { value: '2026-12-18' },
+      endTime: { value: '' },
+    },
+  };
+  const multiAllDay = await mapRowToEvent(multiAllDayRow, timedMapping, 'America/Chicago');
+  assert.ok(multiAllDay);
+  assert.equal(multiAllDay.start.date, '2026-12-15');
+  assert.equal(multiAllDay.end.date, '2026-12-19');
+  assert.equal(multiAllDay.recurrence, undefined);
+
+  // 2. Multi-day with Start Time (9:00 AM) and End Time (5:00 PM) -> repeats daily Dec 15..18 at 09:00-17:00
+  const multiTimedRow = {
+    id: 'md-timed',
+    cells: {
+      title: { value: 'VBS Camp Sessions' },
+      startDate: { value: '2026-12-15' },
+      startTime: { value: '9:00 AM' },
+      endDate: { value: '2026-12-18' },
+      endTime: { value: '5:00 PM' },
+    },
+  };
+  const multiTimed = await mapRowToEvent(multiTimedRow, timedMapping, 'America/Chicago');
+  assert.ok(multiTimed);
+  assert.equal(multiTimed.start.dateTime, '2026-12-15T09:00:00');
+  assert.equal(multiTimed.end.dateTime, '2026-12-15T17:00:00');
+  // 2026-12-18 23:59:59 CST (UTC-6) = 2026-12-19 05:59:59Z
+  assert.deepEqual(multiTimed.recurrence, ['RRULE:FREQ=DAILY;UNTIL=20261219T055959Z']);
+
+  // 3. Multi-day timed with no End Time -> repeats daily for 1 hour (10:00 -> 11:00)
+  const multiTimedNoEndRow = {
+    id: 'md-timed-noend',
+    cells: {
+      title: { value: 'Morning Devotional' },
+      startDate: { value: '2026-12-15' },
+      startTime: { value: '10:00 AM' },
+      endDate: { value: '2026-12-17' },
+      endTime: { value: '' },
+    },
+  };
+  const multiTimedNoEnd = await mapRowToEvent(multiTimedNoEndRow, timedMapping, 'UTC');
+  assert.ok(multiTimedNoEnd);
+  assert.equal(multiTimedNoEnd.start.dateTime, '2026-12-15T10:00:00');
+  assert.equal(multiTimedNoEnd.end.dateTime, '2026-12-15T11:00:00');
+  assert.deepEqual(multiTimedNoEnd.recurrence, ['RRULE:FREQ=DAILY;UNTIL=20261217T235959Z']);
+
+  // 4. Single-day timed event (startDate === endDate) -> NOT recurring
+  const singleTimedRow = {
+    id: 'sd-timed',
+    cells: {
+      title: { value: 'One-Off Briefing' },
+      startDate: { value: '2026-12-15' },
+      startTime: { value: '2:00 PM' },
+      endDate: { value: '2026-12-15' },
+      endTime: { value: '3:30 PM' },
+    },
+  };
+  const singleTimed = await mapRowToEvent(singleTimedRow, timedMapping, 'UTC');
+  assert.ok(singleTimed);
+  assert.equal(singleTimed.start.dateTime, '2026-12-15T14:00:00');
+  assert.equal(singleTimed.end.dateTime, '2026-12-15T15:30:00');
+  assert.equal(singleTimed.recurrence, undefined);
+
+  // 5. Overnight multi-day timed event (10:00 PM -> 1:00 AM) repeats daily Dec 15..17
+  const overnightRow = {
+    id: 'md-overnight',
+    cells: {
+      title: { value: 'Night Watch' },
+      startDate: { value: '2026-12-15' },
+      startTime: { value: '10:00 PM' },
+      endDate: { value: '2026-12-17' },
+      endTime: { value: '1:00 AM' },
+    },
+  };
+  const overnight = await mapRowToEvent(overnightRow, timedMapping, 'UTC');
+  assert.ok(overnight);
+  assert.equal(overnight.start.dateTime, '2026-12-15T22:00:00');
+  assert.equal(overnight.end.dateTime, '2026-12-16T01:00:00');
+  assert.deepEqual(overnight.recurrence, ['RRULE:FREQ=DAILY;UNTIL=20261217T235959Z']);
+});

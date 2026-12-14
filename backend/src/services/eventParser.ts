@@ -265,6 +265,44 @@ function buildWeeklyRRule(
   return `RRULE:FREQ=WEEKLY;BYDAY=${byDays.join(',')};UNTIL=${until}`;
 }
 
+function buildDailyRRule(endDateOnly: string, timezone: string): string {
+  return `RRULE:FREQ=DAILY;UNTIL=${endOfDayUntilUtc(endDateOnly, timezone)}`;
+}
+
+function buildTimedOccurrenceBounds(
+  occDate: string,
+  startTimePart: string,
+  endTimeStr?: string
+): { startDateTime: string; endDateTime: string } {
+  const occStartDateTime = `${occDate}T${startTimePart}`;
+  const hasExplicitEndTime = Boolean(endTimeStr && endTimeStr.trim().length > 0);
+  const endParsedOnOcc = hasExplicitEndTime
+    ? parseSmartsheetDateTime(occDate, endTimeStr, 10, 0, false)
+    : null;
+
+  let occEndDateTime: string;
+  if (endParsedOnOcc?.hasTime && endParsedOnOcc.dateTime) {
+    if (endParsedOnOcc.dateTime <= occStartDateTime) {
+      // Overnight occurrence ends the following day
+      const endTimePart = endParsedOnOcc.dateTime.split('T')[1] || startTimePart;
+      occEndDateTime = `${addDaysToDateString(occDate, 1)}T${endTimePart}`;
+    } else {
+      occEndDateTime = endParsedOnOcc.dateTime;
+    }
+  } else {
+    const [h, min, s] = startTimePart.split(':').map(Number);
+    let endH = (h || 0) + 1;
+    let endDatePart = occDate;
+    if (endH >= 24) {
+      endH -= 24;
+      endDatePart = addDaysToDateString(occDate, 1);
+    }
+    occEndDateTime = `${endDatePart}T${String(endH).padStart(2, '0')}:${String(min || 0).padStart(2, '0')}:${String(s || 0).padStart(2, '0')}`;
+  }
+
+  return { startDateTime: occStartDateTime, endDateTime: occEndDateTime };
+}
+
 export interface RecurrenceSpec {
   active: boolean;
   hasOccurrence: boolean;
@@ -473,36 +511,12 @@ function mapRowToEventStandardInternal(
       };
     } else {
       const startTimePart = startParsed.dateTime!.split('T')[1] || '09:00:00';
-      const occStartDateTime = `${occDate}T${startTimePart}`;
-      const hasExplicitEndTime = Boolean(endTimeStr && endTimeStr.trim().length > 0);
-      const endParsedOnOcc = hasExplicitEndTime
-        ? parseSmartsheetDateTime(occDate, endTimeStr, 10, 0, false)
-        : null;
-
-      let occEndDateTime: string;
-      if (endParsedOnOcc?.hasTime && endParsedOnOcc.dateTime) {
-        if (endParsedOnOcc.dateTime <= occStartDateTime) {
-          // Overnight occurrence ends the following day
-          const endTimePart = endParsedOnOcc.dateTime.split('T')[1] || startTimePart;
-          occEndDateTime = `${addDaysToDateString(occDate, 1)}T${endTimePart}`;
-        } else {
-          occEndDateTime = endParsedOnOcc.dateTime;
-        }
-      } else {
-        const [h, min, s] = startTimePart.split(':').map(Number);
-        let endH = (h || 0) + 1;
-        let endDatePart = occDate;
-        if (endH >= 24) {
-          endH -= 24;
-          endDatePart = addDaysToDateString(occDate, 1);
-        }
-        occEndDateTime = `${endDatePart}T${String(endH).padStart(2, '0')}:${String(min || 0).padStart(2, '0')}:${String(s || 0).padStart(2, '0')}`;
-      }
+      const { startDateTime, endDateTime } = buildTimedOccurrenceBounds(occDate, startTimePart, endTimeStr);
 
       event = {
         summary: title,
-        start: { dateTime: occStartDateTime, timeZone: timezone },
-        end: { dateTime: occEndDateTime, timeZone: timezone },
+        start: { dateTime: startDateTime, timeZone: timezone },
+        end: { dateTime: endDateTime, timeZone: timezone },
         recurrence: [rrule],
       };
     }
@@ -524,31 +538,25 @@ function mapRowToEventStandardInternal(
         start: { date: startParsed.dateOnly, timeZone: timezone },
         end: { date: endDateOnly, timeZone: timezone },
       };
+    } else if (endDateStr && endParsed?.dateOnly && endParsed.dateOnly > startParsed.dateOnly) {
+      // Multi-day timed event: repeat daily from startDate through endDate using startTime -> endTime on each day
+      const startTimePart = startParsed.dateTime!.split('T')[1] || '09:00:00';
+      const { startDateTime, endDateTime } = buildTimedOccurrenceBounds(startParsed.dateOnly, startTimePart, endTimeStr);
+      event = {
+        summary: title,
+        start: { dateTime: startDateTime, timeZone: timezone },
+        end: { dateTime: endDateTime, timeZone: timezone },
+        recurrence: [buildDailyRRule(endParsed.dateOnly, timezone)],
+      };
     } else {
-      // Timed event: both start and end MUST be dateTime for Google Calendar
-      let endDateTime = endParsed?.hasTime && endParsed?.dateTime ? endParsed.dateTime : undefined;
-      const startTimeMs = new Date(startParsed.dateTime!).getTime();
-      if (!endDateTime || new Date(endDateTime).getTime() <= startTimeMs) {
-        // Default to 1 hour after start if no valid end time is specified
-        const [datePart, timePart] = startParsed.dateTime!.split('T');
-        if (timePart) {
-          const [h, min, s] = timePart.split(':').map(Number);
-          let endH = (h || 0) + 1;
-          let endDatePart = datePart;
-          if (endH >= 24) {
-            endH -= 24;
-            endDatePart = addDaysToDateString(datePart, 1);
-          }
-          endDateTime = `${endDatePart}T${String(endH).padStart(2, '0')}:${String(min || 0).padStart(2, '0')}:${String(s || 0).padStart(2, '0')}`;
-        } else {
-          endDateTime = startParsed.dateTime;
-        }
-      }
+      // Single-day timed event: both start and end MUST be dateTime for Google Calendar
+      const startTimePart = startParsed.dateTime!.split('T')[1] || '09:00:00';
+      const { startDateTime, endDateTime } = buildTimedOccurrenceBounds(startParsed.dateOnly, startTimePart, endTimeStr);
 
       event = {
         summary: title,
-        start: { dateTime: startParsed.dateTime!, timeZone: timezone },
-        end: { dateTime: endDateTime!, timeZone: timezone },
+        start: { dateTime: startDateTime, timeZone: timezone },
+        end: { dateTime: endDateTime, timeZone: timezone },
       };
     }
   }
